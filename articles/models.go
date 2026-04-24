@@ -1,12 +1,84 @@
 package articles
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"sort"
 	"strconv"
+	"time"
 
 	"github.com/gothinkster/golang-gin-realworld-example-app/common"
 	"github.com/gothinkster/golang-gin-realworld-example-app/users"
 	"gorm.io/gorm"
 )
+
+const (
+	CacheTTL           = 5 * time.Minute
+	HotTagArticleLimit = 10
+)
+
+func generateCacheKey(tags []string, author, favorited, limit, offset string) string {
+	sortedTags := make([]string, len(tags))
+	copy(sortedTags, tags)
+	sort.Strings(sortedTags)
+
+	key := fmt.Sprintf("articles:tags=%v:author=%s:favorited=%s:limit=%s:offset=%s",
+		sortedTags, author, favorited, limit, offset)
+
+	hash := sha256.Sum256([]byte(key))
+	return "articles:" + hex.EncodeToString(hash[:])[:16]
+}
+
+func getHotTags(db *gorm.DB) ([]string, error) {
+	type tagCount struct {
+		Tag   string
+		Count int64
+	}
+
+	var results []tagCount
+	err := db.Table("tag_models").
+		Select("tag_models.tag, COUNT(article_tags.article_model_id) as count").
+		Joins("JOIN article_tags ON article_tags.tag_model_id = tag_models.id").
+		Group("tag_models.id, tag_models.tag").
+		Order("count DESC").
+		Limit(HotTagArticleLimit).
+		Scan(&results).Error
+
+	if err != nil {
+		return nil, err
+	}
+
+	tags := make([]string, len(results))
+	for i, r := range results {
+		tags[i] = r.Tag
+	}
+	return tags, nil
+}
+
+func isHotTagCacheable(tags []string, author, favorited string) bool {
+	if author != "" || favorited != "" {
+		return false
+	}
+
+	if len(tags) != 1 || tags[0] == "" {
+		return false
+	}
+
+	return true
+}
+
+func InvalidateArticleCache(ctx context.Context, article *ArticleModel) {
+	if !common.CacheEnabled {
+		return
+	}
+
+	for _, tag := range article.Tags {
+		pattern := fmt.Sprintf("articles:*tag=%s*", tag.Tag)
+		common.DeleteCacheByPattern(ctx, pattern)
+	}
+}
 
 type ArticleModel struct {
 	gorm.Model
@@ -184,10 +256,10 @@ func getAllTags() ([]TagModel, error) {
 }
 
 func FindManyArticle(tag, author, limit, offset, favorited string) ([]ArticleModel, int, error) {
-	return FindManyArticleWithBlockedUsers(tag, author, limit, offset, favorited, []uint{})
+	return FindManyArticleWithBlockedUsers([]string{tag}, tag, author, limit, offset, favorited, []uint{})
 }
 
-func FindManyArticleWithBlockedUsers(tag, author, limit, offset, favorited string, blockedUserIDs []uint) ([]ArticleModel, int, error) {
+func FindManyArticleWithBlockedUsers(tags []string, tag, author, limit, offset, favorited string, blockedUserIDs []uint) ([]ArticleModel, int, error) {
 	db := common.GetDB()
 	var models []ArticleModel
 	var count int
@@ -212,46 +284,45 @@ func FindManyArticleWithBlockedUsers(tag, author, limit, offset, favorited strin
 	}
 
 	tx := db.Begin()
-	if tag != "" {
-		var tagModel TagModel
-		tx.Where(TagModel{Tag: tag}).First(&tagModel)
-		if tagModel.ID != 0 {
-			var tempModels []ArticleModel
-			if err := tx.Model(&tagModel).Association("ArticleModels").Find(&tempModels); err != nil {
-				tx.Rollback()
-				return models, count, err
-			}
 
-			var filteredModels []ArticleModel
-			for _, m := range tempModels {
-				isBlocked := false
-				for _, blockedID := range blockedArticleUserIDs {
-					if m.AuthorID == blockedID {
-						isBlocked = true
-						break
-					}
-				}
-				if !isBlocked {
-					filteredModels = append(filteredModels, m)
-				}
-			}
-
-			count = len(filteredModels)
-			if len(filteredModels) > 0 {
-				var ids []uint
-				start := offset_int
-				end := offset_int + limit_int
-				if end > len(filteredModels) {
-					end = len(filteredModels)
-				}
-				for i := start; i < end; i++ {
-					ids = append(ids, filteredModels[i].ID)
-				}
-				if len(ids) > 0 {
-					tx.Preload("Author.UserModel").Preload("Tags").Where("id IN ?", ids).Order("updated_at desc").Find(&models)
-				}
-			}
+	var validTags []TagModel
+	hasTagFilter := len(tags) > 0 && tags[0] != ""
+	if hasTagFilter {
+		tx.Where("tag IN ?", tags).Find(&validTags)
+		if len(validTags) == 0 {
+			tx.Commit()
+			return []ArticleModel{}, 0, nil
 		}
+	}
+
+	if hasTagFilter {
+		articleIDs, err := findArticleIDsWithAllTags(tx, validTags)
+		if err != nil {
+			tx.Rollback()
+			return models, count, err
+		}
+
+		if len(articleIDs) == 0 {
+			tx.Commit()
+			return []ArticleModel{}, 0, nil
+		}
+
+		query := tx.Model(&ArticleModel{}).Where("id IN ?", articleIDs)
+		if len(blockedArticleUserIDs) > 0 {
+			query = query.Where("author_id NOT IN ?", blockedArticleUserIDs)
+		}
+
+		var count64 int64
+		query.Count(&count64)
+		count = int(count64)
+
+		findQuery := tx.Preload("Author.UserModel").Preload("Tags").
+			Where("id IN ?", articleIDs)
+		if len(blockedArticleUserIDs) > 0 {
+			findQuery = findQuery.Where("author_id NOT IN ?", blockedArticleUserIDs)
+		}
+		findQuery.Offset(offset_int).Limit(limit_int).Order("updated_at desc").Find(&models)
+
 	} else if author != "" {
 		var userModel users.UserModel
 		tx.Where(users.UserModel{Username: author}).First(&userModel)
@@ -266,26 +337,14 @@ func FindManyArticleWithBlockedUsers(tag, author, limit, offset, favorited strin
 		}
 
 		if !isBlocked && articleUserModel.ID != 0 {
-			var tempModels []ArticleModel
-			if err := tx.Model(&articleUserModel).Association("ArticleModels").Find(&tempModels); err != nil {
-				tx.Rollback()
-				return models, count, err
-			}
-			count = len(tempModels)
-			if len(tempModels) > 0 {
-				var ids []uint
-				start := offset_int
-				end := offset_int + limit_int
-				if end > len(tempModels) {
-					end = len(tempModels)
-				}
-				for i := start; i < end; i++ {
-					ids = append(ids, tempModels[i].ID)
-				}
-				if len(ids) > 0 {
-					tx.Preload("Author.UserModel").Preload("Tags").Where("id IN ?", ids).Order("updated_at desc").Find(&models)
-				}
-			}
+			query := tx.Model(&ArticleModel{}).Where("author_id = ?", articleUserModel.ID)
+			var count64 int64
+			query.Count(&count64)
+			count = int(count64)
+
+			tx.Preload("Author.UserModel").Preload("Tags").
+				Where("author_id = ?", articleUserModel.ID).
+				Offset(offset_int).Limit(limit_int).Order("updated_at desc").Find(&models)
 		}
 	} else if favorited != "" {
 		var userModel users.UserModel
@@ -303,32 +362,18 @@ func FindManyArticleWithBlockedUsers(tag, author, limit, offset, favorited strin
 			}
 
 			if len(articleIDs) > 0 {
-				var tempModels []ArticleModel
-				tx.Preload("Author.UserModel").Preload("Tags").Where("id IN ?", articleIDs).Order("updated_at desc").Find(&tempModels)
-
-				var filteredModels []ArticleModel
-				for _, m := range tempModels {
-					isBlocked := false
-					for _, blockedID := range blockedArticleUserIDs {
-						if m.AuthorID == blockedID {
-							isBlocked = true
-							break
-						}
-					}
-					if !isBlocked {
-						filteredModels = append(filteredModels, m)
-					}
+				query := tx.Model(&ArticleModel{}).Where("id IN ?", articleIDs)
+				if len(blockedArticleUserIDs) > 0 {
+					query = query.Where("author_id NOT IN ?", blockedArticleUserIDs)
 				}
 
-				count = len(filteredModels)
-				start := offset_int
-				end := offset_int + limit_int
-				if end > len(filteredModels) {
-					end = len(filteredModels)
-				}
-				if start < end {
-					models = filteredModels[start:end]
-				}
+				var count64 int64
+				query.Count(&count64)
+				count = int(count64)
+
+				tx.Preload("Author.UserModel").Preload("Tags").
+					Where("id IN ?", articleIDs).
+					Offset(offset_int).Limit(limit_int).Order("updated_at desc").Find(&models)
 			}
 		}
 	} else {
@@ -350,6 +395,28 @@ func FindManyArticleWithBlockedUsers(tag, author, limit, offset, favorited strin
 
 	err := tx.Commit().Error
 	return models, count, err
+}
+
+func findArticleIDsWithAllTags(tx *gorm.DB, tags []TagModel) ([]uint, error) {
+	if len(tags) == 0 {
+		return []uint{}, nil
+	}
+
+	tagIDs := make([]uint, len(tags))
+	for i, t := range tags {
+		tagIDs[i] = t.ID
+	}
+
+	var articleIDs []uint
+	query := tx.Table("article_models").
+		Select("article_models.id").
+		Joins("JOIN article_tags ON article_tags.article_model_id = article_models.id").
+		Where("article_tags.tag_model_id IN ?", tagIDs).
+		Group("article_models.id").
+		Having("COUNT(DISTINCT article_tags.tag_model_id) = ?", len(tags)).
+		Pluck("id", &articleIDs)
+
+	return articleIDs, query.Error
 }
 
 func (self *ArticleUserModel) GetArticleFeed(limit, offset string) ([]ArticleModel, int, error) {

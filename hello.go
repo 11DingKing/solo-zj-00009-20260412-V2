@@ -20,11 +20,19 @@ func Migrate(db *gorm.DB) {
 	db.AutoMigrate(&articles.ArticleUserModel{})
 	db.AutoMigrate(&articles.CommentModel{})
 	db.AutoMigrate(&articles.ReportModel{})
+
+	if err := db.Exec("CREATE INDEX IF NOT EXISTS idx_article_tags_tag_article ON article_tags(tag_model_id, article_model_id)").Error; err != nil {
+		log.Printf("Warning: failed to create composite index on article_tags: %v", err)
+	}
+	if err := db.Exec("CREATE INDEX IF NOT EXISTS idx_article_tags_article_tag ON article_tags(article_model_id, tag_model_id)").Error; err != nil {
+		log.Printf("Warning: failed to create composite index on article_tags: %v", err)
+	}
 }
 
 func main() {
 
 	db := common.Init()
+	common.InitCache()
 	Migrate(db)
 	sqlDB, err := db.DB()
 	if err != nil {

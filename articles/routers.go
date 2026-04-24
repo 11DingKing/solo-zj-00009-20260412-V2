@@ -2,13 +2,19 @@ package articles
 
 import (
 	"errors"
+	"net/http"
+	"strconv"
+
 	"github.com/gin-gonic/gin"
 	"github.com/gothinkster/golang-gin-realworld-example-app/common"
 	"github.com/gothinkster/golang-gin-realworld-example-app/users"
 	"gorm.io/gorm"
-	"net/http"
-	"strconv"
 )
+
+type CachedArticleListResponse struct {
+	Articles      []map[string]interface{} `json:"articles"`
+	ArticlesCount int                       `json:"articlesCount"`
+}
 
 func ArticlesRegister(router *gin.RouterGroup) {
 	router.GET("/feed", ArticleFeed)
@@ -43,18 +49,24 @@ func ArticleCreate(c *gin.Context) {
 		c.JSON(http.StatusUnprocessableEntity, common.NewValidatorError(err))
 		return
 	}
-	//fmt.Println(articleModelValidator.articleModel.Author.UserModel)
 
 	if err := SaveOne(&articleModelValidator.articleModel); err != nil {
 		c.JSON(http.StatusUnprocessableEntity, common.NewError("database", err))
 		return
 	}
+
+	InvalidateArticleCache(c.Request.Context(), &articleModelValidator.articleModel)
+
 	serializer := ArticleSerializer{c, articleModelValidator.articleModel}
 	c.JSON(http.StatusCreated, gin.H{"article": serializer.Response()})
 }
 
 func ArticleList(c *gin.Context) {
-	tag := c.Query("tag")
+	tags := c.QueryArray("tag")
+	tag := ""
+	if len(tags) > 0 {
+		tag = tags[0]
+	}
 	author := c.Query("author")
 	favorited := c.Query("favorited")
 	limit := c.Query("limit")
@@ -63,13 +75,37 @@ func ArticleList(c *gin.Context) {
 	myUserModel := c.MustGet("my_user_model").(users.UserModel)
 	blockedUserIDs := myUserModel.GetBlockedUserIDs()
 
-	articleModels, modelCount, err := FindManyArticleWithBlockedUsers(tag, author, limit, offset, favorited, blockedUserIDs)
+	useCache := common.CacheEnabled && isHotTagCacheable(tags, author, favorited)
+	var cacheKey string
+
+	if useCache {
+		cacheKey = generateCacheKey(tags, author, favorited, limit, offset)
+		var cachedResp CachedArticleListResponse
+		if err := common.GetCache(c.Request.Context(), cacheKey, &cachedResp); err == nil {
+			c.JSON(http.StatusOK, cachedResp)
+			return
+		}
+	}
+
+	articleModels, modelCount, err := FindManyArticleWithBlockedUsers(tags, tag, author, limit, offset, favorited, blockedUserIDs)
 	if err != nil {
 		c.JSON(http.StatusNotFound, common.NewError("articles", errors.New("Invalid param")))
 		return
 	}
+
 	serializer := ArticlesSerializer{c, articleModels}
-	c.JSON(http.StatusOK, gin.H{"articles": serializer.Response(), "articlesCount": modelCount})
+	articlesResponse := serializer.Response()
+
+	response := CachedArticleListResponse{
+		Articles:      articlesResponse,
+		ArticlesCount: modelCount,
+	}
+
+	if useCache {
+		common.SetCache(c.Request.Context(), cacheKey, response, CacheTTL)
+	}
+
+	c.JSON(http.StatusOK, response)
 }
 
 func ArticleFeed(c *gin.Context) {
